@@ -1,0 +1,491 @@
+import chai from 'chai';
+const { expect } = chai;
+import { Server } from 'http';
+import { AddressInfo } from 'net';
+import { after, before, describe, it, beforeEach, afterEach } from 'mocha';
+import { Subscription } from 'rxjs';
+import supertest from 'supertest';
+import { take } from 'rxjs';
+import RxHttpServer from '../src/index';
+
+describe('RxHttpServer - Comprehensive Tests', () => {
+  let server: RxHttpServer;
+  let testServer: Server;
+  let baseUrl: string;
+  let testPort: number;
+  let requestSubscription: Subscription;
+
+  before(() => {
+    // No setup here, each test will create its own server
+  });
+
+  afterEach((done) => {
+    // Clean up after each test
+    if (requestSubscription) {
+      requestSubscription.unsubscribe();
+    }
+    if (testServer) {
+      testServer.close(() => {
+        testServer = null as any;
+        done();
+      });
+    } else {
+      done();
+    }
+  });
+
+  function setupServer(): Promise<void> {
+    return new Promise((resolve) => {
+      server = new RxHttpServer();
+      
+      // Default request handler that can be overridden in tests
+      requestSubscription = server.requests.subscribe(({ request, response }) => {
+        if (request.url === '/test') {
+          response.setHeader('Content-Type', 'application/json');
+          response.end(JSON.stringify({ message: 'Test successful' }));
+        } else if (request.url === '/echo' && request.method === 'POST') {
+          let body = '';
+          request.on('data', (chunk) => body += chunk);
+          request.on('end', () => {
+            response.setHeader('Content-Type', 'application/json');
+            response.end(body);
+          });
+        } else {
+          response.statusCode = 404;
+          response.setHeader('Content-Type', 'application/json');
+          response.end(JSON.stringify({ error: 'Not Found' }));
+        }
+      });
+
+      testServer = server.listen(0, () => {
+        const address = testServer.address() as AddressInfo;
+        testPort = address.port;
+        baseUrl = `http://localhost:${testPort}`;
+        resolve();
+      });
+    });
+  }
+
+  describe('HTTP Server Basic Functionality', () => {
+    beforeEach(async () => {
+      await setupServer();
+    });
+
+    it('should handle GET requests', async () => {
+      const response = await supertest(baseUrl)
+        .get('/test')
+        .expect(200)
+        .expect('Content-Type', /json/);
+      
+      expect(response.body).to.be.an('object');
+      expect(response.body).to.have.property('message', 'Test successful');
+    });
+
+    it('should handle POST requests with body', async () => {
+      const testData = { test: 'data' };
+      const response = await supertest(baseUrl)
+        .post('/echo')
+        .send(testData)
+        .expect(200)
+        .expect('Content-Type', /json/);
+      
+      expect(response.body).to.deep.equal(testData);
+    });
+
+    it('should return 404 for unknown routes', async () => {
+      await supertest(baseUrl)
+        .get('/nonexistent')
+        .expect(404)
+        .expect('Content-Type', /json/);
+    });
+  });
+
+  describe('Event Observables', () => {
+    it('should emit request events', (done) => {
+      // Create a temporary server for this test to avoid interference
+      const tempServer = new RxHttpServer();
+      const tempTestServer = tempServer.listen(0, () => {
+        const tempPort = (tempTestServer.address() as AddressInfo).port;
+        const tempUrl = `http://localhost:${tempPort}`;
+
+        const request$ = tempServer.requests.pipe(take(1)).subscribe(({ request, response }) => {
+          try {
+            expect(request).to.exist;
+            expect(response).to.exist;
+            response.end('OK');
+            done();
+          } catch (err) {
+            done(err);
+          } finally {
+            request$.unsubscribe();
+            tempTestServer.close();
+          }
+        });
+
+        // Make a request to trigger the event
+        supertest(tempUrl).get('/test').end(() => {});
+      });
+    });
+
+    it('should emit connection events', (done) => {
+      // Create a temporary server for this test to avoid interference
+      const tempServer = new RxHttpServer();
+      const tempTestServer = tempServer.listen(0, () => {
+        const tempPort = (tempTestServer.address() as AddressInfo).port;
+        const tempUrl = `http://localhost:${tempPort}`;
+
+        const connection$ = tempServer.connections.pipe(take(1)).subscribe({
+          next: (socket) => {
+            try {
+              expect(socket).to.exist;
+              done();
+            } catch (err) {
+              done(err);
+            } finally {
+              connection$.unsubscribe();
+              tempTestServer.close();
+            }
+          },
+          error: (err) => {
+            connection$.unsubscribe();
+            tempTestServer.close();
+            done(err);
+          }
+        });
+
+        // Make a request to trigger the connection event
+        supertest(tempUrl).get('/test').end(() => {});
+      });
+    }).timeout(5000);
+
+    it('should emit close events', (done) => {
+      const tempServer = new RxHttpServer();
+      const close$ = tempServer.closes.pipe(take(1)).subscribe(() => {
+        close$.unsubscribe();
+        done();
+      });
+
+      const srv = tempServer.listen(0, () => {
+        srv.close();
+      });
+    });
+
+    it('should emit error events', (done) => {
+      const errorServer = new RxHttpServer();
+      let testServer: Server | null = null;
+      let error$: Subscription | null = null;
+
+      const cleanup = () => {
+        error$?.unsubscribe();
+        testServer?.close(() => {});
+      };
+
+      try {
+        error$ = errorServer.serverErrors.pipe(take(1)).subscribe({
+          next: (err) => {
+            try {
+              expect(err).to.exist;
+              done();
+            } catch (e) {
+              done(e as Error);
+            } finally {
+              cleanup();
+            }
+          },
+          error: (err) => {
+            cleanup();
+            done(err);
+          }
+        });
+
+        testServer = errorServer.listen(0, () => {
+          // Simulate an error by destroying the server's underlying socket
+          const serverSocket = (errorServer as any)['serverSocket'];
+          if (serverSocket) {
+            serverSocket.emit('error', new Error('Test error'));
+          } else {
+            cleanup();
+            done(new Error('Server socket not available'));
+          }
+        });
+
+        // Add error handler to prevent uncaught exception
+        testServer.on('error', () => {});
+      } catch (err) {
+        cleanup();
+        done(err as Error);
+      }
+    }).timeout(5000);
+  });
+
+  describe('Server Configuration', () => {
+    it('should respect timeout settings', function(done) {
+      this.timeout(5000);
+      
+      const customServer = new RxHttpServer();
+      customServer.timeout = 100; // 100ms timeout
+      
+      customServer.requests.subscribe(({ response }) => {
+        // Intentionally delay response to trigger timeout
+        setTimeout(() => response.end('Too late'), 200);
+      });
+
+      const srv = customServer.listen(0);
+      const port = (srv.address() as AddressInfo).port;
+      
+      const { request } = require('http');
+      const req = request({
+        host: 'localhost',
+        port,
+        method: 'GET',
+        timeout: 1000 // Client timeout as a fallback
+      }, (res) => {
+        // Should not get here as the server should time out first
+        res.resume(); // Drain the response
+        srv.close(() => {
+          done(new Error('Request should have timed out'));
+        });
+      });
+
+      req.on('error', (err: any) => {
+        try {
+          // On Windows, we might get ECONNRESET, on Linux ETIMEDOUT
+          expect(['ECONNRESET', 'ETIMEDOUT']).to.include(err.code);
+          done();
+        } catch (assertErr) {
+          done(assertErr);
+        } finally {
+          srv.close();
+        }
+      });
+
+      req.on('timeout', () => {
+        req.destroy();
+      });
+
+      req.end();
+    });
+
+    it('should handle keep-alive timeouts', (done) => {
+      const customServer = new RxHttpServer();
+      customServer.keepAliveTimeout = 100; // 100ms keep-alive timeout
+      
+      customServer.requests.subscribe(({ response }) => {
+        response.end('OK');
+      });
+
+      const srv = customServer.listen(0, async () => {
+        const port = (srv.address() as AddressInfo).port;
+        await supertest(`http://localhost:${port}`).get('/');
+        
+        // Wait for keep-alive timeout
+        setTimeout(() => {
+          srv.close();
+          done();
+        }, 200);
+      });
+    });
+  });
+
+  describe('HTTP Upgrade and Connect', () => {
+    it('should handle HTTP upgrade requests', (done) => {
+      const upgradeServer = new RxHttpServer();
+      
+      upgradeServer.upgrades.subscribe(({ request, socket, head }) => {
+        try {
+          expect(request).to.exist;
+          expect(socket).to.exist;
+          expect(head).to.exist;
+          socket.end('HTTP/1.1 101 Web Socket Protocol Handshake\r\n\r\n');
+          done();
+        } catch (err) {
+          done(err);
+        } finally {
+          upgradeServer.close();
+        }
+      });
+
+      const srv = upgradeServer.listen(0, async () => {
+        try {
+          const port = (srv.address() as AddressInfo).port;
+          const { request } = await import('http');
+          const req = request({
+            port,
+            method: 'GET',
+            headers: { 'Connection': 'Upgrade', 'Upgrade': 'websocket' }
+          });
+          req.end();
+        } catch (err) {
+          done(err);
+        }
+      });
+    });
+  });
+
+  describe('Error Handling', () => {
+    it('should handle client errors', function(done) {
+      this.timeout(5000);
+      
+      const errorServer = new RxHttpServer();
+      let testServer: Server | null = null;
+      let clientError$: Subscription | null = null;
+      let testClient: any = null;
+      
+      const cleanup = () => {
+        clientError$?.unsubscribe();
+        testClient?.destroy();
+        testServer?.close();
+      };
+
+      try {
+        clientError$ = errorServer.clientErrors.pipe(take(1)).subscribe({
+          next: ({ exception, socket }) => {
+            try {
+              expect(exception).to.exist;
+              expect(socket).to.exist;
+              done();
+            } catch (err) {
+              done(err as Error);
+            } finally {
+              cleanup();
+            }
+          },
+          error: (err) => {
+            cleanup();
+            done(err);
+          }
+        });
+
+        testServer = errorServer.listen(0, () => {
+          try {
+            const port = (testServer!.address() as AddressInfo).port;
+            const { connect } = require('net');
+            
+            testClient = connect({ port, allowHalfOpen: true }, () => {
+              try {
+                testClient.write('GET / HTTP/1.1\r\n');
+                testClient.write('Host: localhost\r\n');
+                testClient.write('Connection: keep-alive\r\n');
+                // Send a very large header to trigger error
+                testClient.write('X-Test: ' + 'x'.repeat(10000) + '\r\n');
+              } catch (err) {
+                cleanup();
+                done(err);
+              }
+            });
+
+            testClient.on('error', () => {
+              // Ignore client errors as they're expected
+            });
+          } catch (err) {
+            cleanup();
+            done(err);
+          } finally {
+            // Ensure cleanup happens in all cases
+            cleanup();
+          }
+        });
+      });
+    });
+  });
+
+  describe('Server Methods', () => {
+    it('should get server address', (done) => {
+      const testServer = new RxHttpServer();
+      
+      // Start the server
+      const srv = testServer.listen(0, () => {
+        try {
+          const address = testServer.address();
+          expect(address).to.have.property('port').that.is.a('number');
+          expect(address).to.have.property('address');
+          expect(address).to.have.property('family');
+          
+          // Close the server and complete the test
+          srv.close(() => {
+            done();
+          });
+        } catch (err) {
+          srv.close(() => {
+            done(err);
+          });
+        }
+      });
+    });
+
+    it('should get connections count', function(done) {
+      this.timeout(5000);
+      
+      const testServer = new RxHttpServer();
+      let connections$: Subscription | null = null;
+      let srv: Server | null = null;
+      
+      const cleanup = () => {
+        connections$?.unsubscribe();
+        srv?.close();
+      };
+
+      try {
+        // Set up request handler
+        testServer.requests.subscribe(({ response }) => {
+          response.end('OK');
+        });
+
+        // Start the server
+        srv = testServer.listen(0, () => {
+          const port = (srv!.address() as AddressInfo).port;
+          
+          // Get initial connections count (should be 0)
+          testServer.getConnections((err, initialCount) => {
+            if (err) {
+              cleanup();
+              return done(err);
+            }
+            
+            expect(initialCount).to.equal(0);
+            
+            // Make a request to create a connection
+            const request = require('http').request({
+              host: 'localhost',
+              port,
+              method: 'GET',
+              agent: new (require('http').Agent)({ keepAlive: true })
+            }, (response) => {
+              response.resume(); // Drain the response
+              
+              // After connection is established, check count again
+              testServer.getConnections((err2, activeCount) => {
+                cleanup();
+                if (err2) return done(err2);
+                
+                try {
+                  expect(activeCount).to.be.a('number').that.is.above(0);
+                  done();
+                } catch (assertErr) {
+                  done(assertErr);
+                }
+              });
+            });
+            
+            request.on('error', (err: any) => {
+              cleanup();
+              done(err);
+            });
+            
+            request.end();
+          });
+        });
+      } catch (err) {
+        cleanup();
+        done(err as Error);
+      }
+    });
+
+    it('should set max headers count', () => {
+      const customServer = new RxHttpServer();
+      customServer.maxHeadersCount = 100;
+      expect(customServer.maxHeadersCount).to.equal(100);
+      customServer.close();
+    });
+  });
+});
